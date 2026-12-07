@@ -744,12 +744,17 @@ class Store:
         await self.reapply()
         return self.torrent
 
-    async def record_torrent(self, client: dict[str, Any], ip: str) -> None:
+    async def record_torrent(self, client: dict[str, Any], ip: str,
+                             hit: Optional[dict[str, Any]] = None) -> None:
         async with self._lock:
             # ban — на сколько секунд клиент потерял доступ (0/нет — только дроп торрента).
+            # У клиента «без бана» бана нет при любом сроке сервера (до 1.2.0 журнал писал срок).
+            ban = 0 if client.get("torrent_noban") else torrent.ban_seconds(self.torrent)
+            # sig/dst/sport — что сработало: сигнатура, куда шёл пакет, порт программы клиента.
+            hit = hit or {}
             journal.record(self.events, journal.KIND_TORRENT, client,
-                           sink=self._log_sink, peer=ip,
-                           ban=torrent.ban_seconds(self.torrent) or None)
+                           sink=self._log_sink, peer=ip, ban=ban or None,
+                           sig=hit.get("kind"), dst=hit.get("dst"), sport=hit.get("sport"))
             await self.persist_state()
 
     async def unban(self, key: str) -> Optional[bool]:

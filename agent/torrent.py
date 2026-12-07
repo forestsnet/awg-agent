@@ -12,7 +12,10 @@
     торрент-пакеты;
   * отчёт — на дропе клиент попадает в set `offenders` (timeout = кулдаун); агент опрашивает
     set, находит клиента по адресу и шлёт вебхук В ФОРМАТЕ Remnawave (torrent_blocker.report,
-    HMAC-SHA256), чтобы бот принял его без правок и мог перевести юзера в DISABLED и т.п.
+    HMAC-SHA256), чтобы бот принял его без правок и мог перевести юзера в DISABLED и т.п.;
+  * что сработало — первый пакет срабатывания (адреса ещё нет в `offenders`) ложится в set
+    `hit_<сигнатура>`: куда шёл и с какого порта. Это уходит в отчёт и журнал: человек
+    «торренты не качал», а по порту видно программу (лаунчер игры с P2P-загрузкой и т.п.).
 
 Бан — по адресу клиента в туннеле, не по внешнему. Внешний у мобильных операторов общий на
 сотни людей (CGNAT) и меняется со сменой сети: бан по нему бил бы по соседям и снимался бы
@@ -60,6 +63,11 @@ _FAMILIES: tuple[tuple[str, str, str, str], ...] = (
     ("ipv4", "ip", "4", "ipv4_addr"),
     ("ipv6", "ip6", "6", "ipv6_addr"),
 )
+# Что сработало: set hit_<сигнатура><4|6> — «клиент . цель . порт клиента . порт цели».
+# Пишется только первый пакет срабатывания, так что set не растёт у того, кто торрентит часами;
+# size — потолок на случай, если нарушителей разом очень много (переполнение ломает только запись).
+HIT_KINDS: tuple[str, ...] = tuple(dict.fromkeys(name for name, _ in _SIGNATURES))
+HIT_SET_SIZE = 4096
 
 
 def ban_seconds(cfg: Optional[dict[str, Any]]) -> int:
@@ -71,9 +79,12 @@ def ban_seconds(cfg: Optional[dict[str, Any]]) -> int:
     return max(0, min(value, MAX_BAN_SECONDS))
 
 
-def ruleset(ban: int) -> str:
+def ruleset(ban: int, hits: bool = True) -> str:
     """Правила btguard. forward: исключение, бан, учёт нарушителя, дроп торрента — для v4 и v6.
-    output: локальный egress (на случай, если агент рядом с локальным прокси) — просто дроп."""
+    output: локальный egress (на случай, если агент рядом с локальным прокси) — просто дроп.
+
+    hits=False — без записи «что сработало»: запасной вариант для ядра, которое не примет
+    set со склейкой адресов и портов или «!= @set» (см. apply)."""
     ban = max(0, int(ban or 0))
     out = [
         f"table inet {TABLE}",
@@ -87,6 +98,11 @@ def ruleset(ban: int) -> str:
             f"    set offenders{n} {{ type {etype}; flags dynamic,timeout; }}",
             f"    set banned{n} {{ type {etype}; flags dynamic,timeout; }}",
         ]
+        for kind in HIT_KINDS if hits else ():
+            out.append(
+                f"    set hit_{kind}{n} {{ type {etype} . {etype} . inet_service . inet_service; "
+                f"flags dynamic,timeout; timeout {OFFENDER_TIMEOUT}s; size {HIT_SET_SIZE}; }}"
+            )
     out += [
         "    counter dht { }",
         "    counter utp { }",
@@ -102,17 +118,27 @@ def ruleset(ban: int) -> str:
         out.append(f"        {fam} daddr @banned{n} drop")
     for proto, fam, n, _ in _FAMILIES:
         for name, sig in _SIGNATURES:
-            upd = f"update @offenders{n} {{ {fam} saddr timeout {OFFENDER_TIMEOUT}s }}"
+            # Что сработало: первый пакет срабатывания — в hit_<сигнатура>. Отдельное правило
+            # без вердикта: переполненный set обрывает только его, дроп и бан ниже остаются.
+            if hits:
+                out.append(
+                    f"        meta nfproto {proto} meta l4proto udp {sig} {fam} saddr != @offenders{n} "
+                    f"add @hit_{name}{n} {{ {fam} saddr . {fam} daddr . udp sport . udp dport }}"
+                )
+            # add, а не update: отметка живёт час от ПЕРВОГО пакета. update продлевал её каждым
+            # пакетом, и клиенту «без бана», бросившему торрент, через час уходил ещё один
+            # отчёт — о торренте, которого уже нет (а отчёты считает лимит наказаний бота).
+            offend = f"add @offenders{n} {{ {fam} saddr timeout {OFFENDER_TIMEOUT}s }}"
             if ban:
                 # «Без бана» у клиента: пакет режем и учитываем для отчёта, но в banned не кладём.
                 # Правило раньше общего — первый drop заканчивает разбор.
                 out.append(
                     f"        meta nfproto {proto} {fam} saddr @noban{n} meta l4proto udp {sig} "
-                    f'{upd} counter name "{name}" drop'
+                    f'{offend} counter name "{name}" drop'
                 )
-                upd += f" update @banned{n} {{ {fam} saddr timeout {ban}s }}"
+                offend += f" update @banned{n} {{ {fam} saddr timeout {ban}s }}"
             out.append(
-                f'        meta nfproto {proto} meta l4proto udp {sig} {upd} counter name "{name}" drop'
+                f'        meta nfproto {proto} meta l4proto udp {sig} {offend} counter name "{name}" drop'
             )
     out += [
         "    }",
@@ -202,9 +228,18 @@ async def apply(clients: list[dict[str, Any]], cfg: Optional[dict[str, Any]] = N
         await _nft("delete", "table", "ip", TABLE)
         rc, out = await _nft("-f", "-", stdin=rules)
         if rc != 0:
-            _applied_rules = None
-            logger.error("btguard не загрузился: %s", out.strip())
-            return False
+            # Запись «что сработало» (агент 1.2.0) — set со склейкой и «!= @set»; старое ядро
+            # может их не принять. Тогда — без записи: дроп и бан важнее подробностей, а отчёт
+            # уйдёт как раньше, с destination: null.
+            rc, plain_out = await _nft("-f", "-", stdin=ruleset(ban, hits=False))
+            if rc != 0:
+                _applied_rules = None
+                logger.error("btguard не загрузился: %s", plain_out.strip())
+                return False
+            logger.warning("btguard: без записи «что сработало» — ядро не приняло правила: %s",
+                           out.strip())
+        # Запоминаем полные правила и при запасном варианте: иначе каждый apply() снова
+        # пробовал бы их и пересобирал таблицу (а пересборка — это потерянные отметки).
         _applied_rules = rules
         if ban:
             for ip, left in kept.items():
@@ -292,6 +327,59 @@ async def _offenders() -> set[str]:
     return (await _set_elements("offenders4")) | (await _set_elements("offenders6"))
 
 
+def _hit_elements(raw: str) -> list[tuple[str, str, int, int, int]]:
+    """Элементы hit_* из `nft -j list set`: (клиент, цель, порт клиента, порт цели, осталось с)."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    out = []
+    for item in data.get("nftables", []) if isinstance(data, dict) else []:
+        s = item.get("set") if isinstance(item, dict) else None
+        if not isinstance(s, dict):
+            continue
+        for el in s.get("elem") or []:
+            left = 0
+            # С таймаутом элемент обёрнут: {"elem": {"val": {"concat": [...]}, "expires": N}}.
+            if isinstance(el, dict) and isinstance(el.get("elem"), dict):
+                try:
+                    left = int(el["elem"].get("expires") or 0)
+                except (TypeError, ValueError):
+                    left = 0
+                el = el["elem"].get("val")
+            if isinstance(el, dict):
+                el = el.get("concat")
+            if not isinstance(el, list) or len(el) != 4:
+                continue
+            try:
+                out.append((str(el[0]), str(el[1]), int(el[2]), int(el[3]), left))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+async def hits() -> dict[str, dict[str, Any]]:
+    """Что сработало у каждого адреса: сигнатура, цель «адрес:порт», порт программы клиента.
+
+    У одного адреса бывает несколько записей (срабатывания раз в час) — берём свежую:
+    срок в set общий, значит, у свежей осталось больше всех.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    left_of: dict[str, int] = {}
+    for kind in HIT_KINDS:
+        for _, _, n, _ in _FAMILIES:
+            rc, raw = await _nft("-j", "list", "set", "inet", TABLE, f"hit_{kind}{n}")
+            if rc != 0:
+                continue
+            for src, dst, sport, dport, left in _hit_elements(raw):
+                if src in left_of and left_of[src] >= left:
+                    continue
+                left_of[src] = left
+                host = f"[{dst}]" if ":" in dst else dst
+                out[src] = {"kind": kind, "dst": f"{host}:{dport}", "sport": sport}
+    return out
+
+
 _TIMEOUT_RE = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?(?:\d+ms)?$")
 
 
@@ -339,8 +427,10 @@ async def unban(client: dict[str, Any]) -> bool:
 
 # ── вебхук в формате Remnawave ──────────────────────────────────────
 
-def _report(cfg: dict[str, Any], client: dict[str, Any], addr: str) -> dict[str, Any]:
+def _report(cfg: dict[str, Any], client: dict[str, Any], addr: str,
+            hit: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     ts = datetime.now(timezone.utc)
+    hit = hit or {}
     # «Без бана» у клиента: правило noban не банит — и отчёт не должен
     # обещать бан, иначе бот напишет человеку «доступ закрыт на час».
     dur = 0 if client.get("torrent_noban") else ban_seconds(cfg)
@@ -369,10 +459,13 @@ def _report(cfg: dict[str, Any], client: dict[str, Any], addr: str) -> dict[str,
                 "xrayReport": {
                     "email": client.get("name") or user_id, "level": 0,
                     "protocol": MARK, "network": "udp",
-                    "source": addr, "destination": None,
+                    "source": addr, "destination": hit.get("dst"),
                     "routeTarget": "btguard", "originalTarget": None,
                     "inboundTag": "wireguard", "inboundName": None, "inboundLocal": None,
                     "outboundTag": MARK, "ts": int(ts.timestamp()),
+                    # Что сработало (агент 1.2.0+): сигнатура dht/tracker/utp и UDP-порт
+                    # программы на устройстве — по нему человек находит, кто торрентит.
+                    "signature": hit.get("kind"), "sourcePort": hit.get("sport"),
                 },
             },
         },
@@ -426,6 +519,7 @@ async def watch(store: Any) -> None:
             offenders = await _offenders()
             now = time.time()
             index = _by_ip(store.clients)
+            details: Optional[dict[str, dict[str, Any]]] = None
             for ip in offenders:
                 client = index.get(ip)
                 # Кулдаун — на клиента, а не на адрес: v4 и v6 одного клиента — один отчёт.
@@ -438,14 +532,21 @@ async def watch(store: Any) -> None:
                     continue
                 if client.get("torrent_exempt"):
                     continue
-                await store.record_torrent(client, ip)
+                if details is None:
+                    # Подробности читаем, только когда есть о ком сообщить, — раз за тик.
+                    details = await hits()
+                hit = details.get(ip)
+                what = f"{hit['kind']} -> {hit['dst']}, порт {hit['sport']}" if hit else "без подробностей"
+                await store.record_torrent(client, ip, hit)
                 if configured(cfg):
                     # Отчёт — в отдельном потоке: urllib синхронный, а три попытки по 10 с
                     # останавливали бы весь агент (и ручки для бота) на полминуты.
-                    st = await asyncio.to_thread(_send, cfg, _report(cfg, client, ip))
-                    logger.info("btguard: торрент у %s (%s) -> вебхук %s", client.get("name"), ip, st)
+                    st = await asyncio.to_thread(_send, cfg, _report(cfg, client, ip, hit))
+                    logger.info("btguard: торрент у %s (%s, %s) -> вебхук %s",
+                                client.get("name"), ip, what, st)
                 else:
-                    logger.info("btguard: торрент у %s (%s) — вебхук не настроен", client.get("name"), ip)
+                    logger.info("btguard: торрент у %s (%s, %s) — вебхук не настроен",
+                                client.get("name"), ip, what)
             # чистим память о давних срабатываниях
             for key in list(seen):
                 if now - seen[key] > OFFENDER_TIMEOUT:

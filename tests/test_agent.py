@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -715,7 +716,41 @@ def main() -> None:
     check("исключение — раньше бана",
           rs_ban.index("ip saddr @exempt4 return") < rs_ban.index("ip saddr @banned4"))
     check("срок 0 — без бана, только дроп торрента",
-          "update @banned" not in rs_none and "update @offenders4" in rs_none)
+          "update @banned" not in rs_none and "add @offenders4 { ip saddr timeout 3600s }" in rs_none)
+    # Отметка нарушителя — час от ПЕРВОГО пакета (add). update продлевал её каждым пакетом:
+    # клиенту «без бана», бросившему торрент, через час уходил отчёт о том, чего уже нет.
+    check("отметка нарушителя не продлевается пакетами (add, не update)",
+          "update @offenders" not in rs_ban and "update @offenders" not in rs_none
+          and "add @offenders6 { ip6 saddr timeout 3600s }" in rs_ban)
+
+    # Что сработало: первый пакет срабатывания — в hit_<сигнатура><семейство>.
+    hit_sets = [
+        f"set hit_{k}{n} {{ type {t} . {t} . inet_service . inet_service; "
+        f"flags dynamic,timeout; timeout 3600s; size {tb.HIT_SET_SIZE}; }}"
+        for k in ("dht", "tracker", "utp") for n, t in (("4", "ipv4_addr"), ("6", "ipv6_addr"))
+    ]
+    check("set'ы «что сработало»: по сигнатуре и семейству, клиент . цель . порты",
+          all(s in rs_ban for s in hit_sets) and all(s in rs_none for s in hit_sets),
+          next((s for s in hit_sets if s not in rs_ban), ""))
+    rec_lines = [ln.strip() for ln in rs_ban.splitlines() if "add @hit_" in ln]
+    check("запись — на каждую сигнатуру в обоих семействах",
+          len(rec_lines) == 2 * len(tb._SIGNATURES), str(len(rec_lines)))
+    check("пишется только первый пакет срабатывания (адреса ещё нет в offenders)",
+          all(("ip saddr != @offenders4" in ln) or ("ip6 saddr != @offenders6" in ln) for ln in rec_lines))
+    check("в запись — клиент, цель и оба порта",
+          "add @hit_dht4 { ip saddr . ip daddr . udp sport . udp dport }" in rs_ban
+          and "add @hit_utp6 { ip6 saddr . ip6 daddr . udp sport . udp dport }" in rs_ban)
+    # Переполненный set обрывает правило с записью — дроп и бан не должны быть в нём же.
+    check("правило записи без вердикта и без счётчика",
+          not any(w in ln.split() for ln in rec_lines for w in ("drop", "accept", "return", "counter")))
+    body = rs_ban.splitlines()
+    ok_order = True
+    for i, ln in enumerate(body):
+        if "add @hit_" in ln:
+            nxt = body[i + 1] if i + 1 < len(body) else ""
+            sig = ln.split("meta l4proto udp ", 1)[1].split(" ip", 1)[0]
+            ok_order = ok_order and sig in nxt and "drop" in nxt
+    check("запись — сразу перед дропом той же сигнатуры", ok_order)
     # «Без бана» у клиента: торрент режем и учитываем, но в banned не кладём — правило
     # стоит раньше общего с баном (первый drop заканчивает разбор).
     nb = rs_ban.index("ip saddr @noban4 meta l4proto udp")
@@ -764,9 +799,195 @@ def main() -> None:
     check("разбор сроков nft", tb._seconds("9m58s780ms") == 598 and tb._seconds("1h2s") == 3602
           and tb._seconds("2d") == 172800, f"{tb._seconds('9m58s780ms')} {tb._seconds('1h2s')}")
 
+    # ── что сработало: разбор set'ов, отчёт, журнал, опрос ──
+    hit_json = {
+        "hit_dht4": {"nftables": [{"metainfo": {"json_schema_version": 1}}, {"set": {
+            "family": "inet", "name": "hit_dht4", "table": "btguard",
+            "elem": [
+                {"elem": {"val": {"concat": ["10.8.0.5", "203.0.113.7", 51413, 6881]},
+                          "timeout": 3600, "expires": 3500}},
+                # тот же клиент позже (у свежей записи срок больше) — в отчёт она
+                {"elem": {"val": {"concat": ["10.8.0.5", "203.0.113.9", 40000, 6881]},
+                          "timeout": 3600, "expires": 3590}},
+            ]}}]},
+        "hit_tracker4": {"nftables": [{"set": {"name": "hit_tracker4", "elem": [
+            {"concat": ["10.8.0.7", "198.51.100.2", 6881, 80]},
+        ]}}]},
+        "hit_utp6": {"nftables": [{"set": {"name": "hit_utp6", "elem": [
+            {"elem": {"val": {"concat": ["fd0a:800::5", "2001:db8::4", 6000, 6881]}, "expires": 10}},
+        ]}}]},
+    }
+    els = tb._hit_elements(json.dumps(hit_json["hit_dht4"]))
+    check("разбор hit_*: элементы с таймаутом", els[0] == ("10.8.0.5", "203.0.113.7", 51413, 6881, 3500)
+          and len(els) == 2, str(els))
+    check("разбор hit_*: элемент без обёртки и мусор", tb._hit_elements(
+        json.dumps(hit_json["hit_tracker4"])) == [("10.8.0.7", "198.51.100.2", 6881, 80, 0)]
+          and tb._hit_elements("не json") == [] and tb._hit_elements('{"nftables": [{"set": {}}]}') == [])
+
+    real_nft = tb._nft
+    nft_calls: list[tuple] = []
+
+    async def fake_nft(*args, stdin=None):
+        nft_calls.append(args)
+        name = args[-1]
+        if args[:3] == ("-j", "list", "set") and name in hit_json:
+            return 0, json.dumps(hit_json[name])
+        return 1, "No such file or directory"
+
+    tb._nft = fake_nft
+    try:
+        got = asyncio.run(tb.hits())
+    finally:
+        tb._nft = real_nft
+    check("что сработало: свежая запись клиента, цель адрес:порт",
+          got.get("10.8.0.5") == {"kind": "dht", "dst": "203.0.113.9:6881", "sport": 40000}, str(got))
+    check("что сработало: трекер и v6 в скобках",
+          got.get("10.8.0.7") == {"kind": "tracker", "dst": "198.51.100.2:80", "sport": 6881}
+          and got.get("fd0a:800::5") == {"kind": "utp", "dst": "[2001:db8::4]:6881", "sport": 6000}, str(got))
+    check("что сработало: опрошены все шесть set'ов",
+          sorted(a[-1] for a in nft_calls) == sorted(f"hit_{k}{n}" for k in tb.HIT_KINDS for n in "46"))
+
+    hit = {"kind": "dht", "dst": "203.0.113.9:6881", "sport": 40000}
+    xr = tb._report({"block_duration": 600}, cl, "10.8.0.5", hit)["data"]["report"]["xrayReport"]
+    check("отчёт: куда шёл пакет, сигнатура и порт программы",
+          xr["destination"] == "203.0.113.9:6881" and xr["signature"] == "dht" and xr["sourcePort"] == 40000,
+          str(xr))
+    xr0 = tb._report({"block_duration": 600}, cl, "10.8.0.5")["data"]["report"]["xrayReport"]
+    check("отчёт без подробностей: null, а не выдумка",
+          xr0["destination"] is None and xr0["signature"] is None and xr0["sourcePort"] is None, str(xr0))
+
+    from agent import journal as jr, state as st12
+
+    def _store(cfg_t: dict) -> object:
+        s = st12.Store.__new__(st12.Store)
+        s._lock = asyncio.Lock()
+        s.events = []
+        s.torrent = cfg_t
+        s._log_sink = lambda client, entry: None
+
+        async def _persist():
+            return None
+        s.persist_state = _persist
+        return s
+
+    s1 = _store({"block_duration": 600})
+    asyncio.run(st12.Store.record_torrent(s1, cl, "10.8.0.5", hit))
+    e1 = s1.events[-1]
+    check("журнал: что сработало и срок бана",
+          e1["kind"] == jr.KIND_TORRENT and e1.get("sig") == "dht" and e1.get("dst") == "203.0.113.9:6881"
+          and e1.get("sport") == 40000 and e1.get("ban") == 600, str(e1))
+    s2 = _store({"block_duration": 600})
+    asyncio.run(st12.Store.record_torrent(s2, {**cl, "torrent_noban": True}, "10.8.0.5"))
+    e2 = s2.events[-1]
+    check("журнал: у клиента «без бана» срока бана нет, подробностей нет — полей нет",
+          "ban" not in e2 and "sig" not in e2 and "dst" not in e2, str(e2))
+
+    # Опрос: одна выборка подробностей за тик, они уходят и в журнал, и в отчёт.
+    sent: list[dict] = []
+    recorded: list[tuple] = []
+    hits_calls = [0]
+
+    class _S:
+        torrent = {"webhook_url": "http://127.0.0.1:9/x", "webhook_secret": "s", "block_duration": 600}
+        clients = [cl, {"id": "c2", "name": "pc", "address": "10.8.0.7/32"}]
+
+        async def record_torrent(self, client, ip, hit=None):
+            recorded.append((client["id"], ip, hit))
+
+    async def fake_hits():
+        hits_calls[0] += 1
+        return {"10.8.0.5": hit}
+
+    async def fake_offenders():
+        return {"10.8.0.5", "10.8.0.7"}
+
+    async def fake_loaded():
+        return True
+
+    saved = (tb._offenders, tb.hits, tb.loaded, tb._send, tb.POLL_SECONDS)
+    tb._offenders, tb.hits, tb.loaded = fake_offenders, fake_hits, fake_loaded
+    tb._send = lambda cfg_, payload: (sent.append(payload), "HTTP 200")[1]
+    tb.POLL_SECONDS = 0.01
+
+    async def _run_watch():
+        try:
+            await asyncio.wait_for(tb.watch(_S()), timeout=0.3)
+        except asyncio.TimeoutError:
+            pass
+    try:
+        asyncio.run(_run_watch())
+    finally:
+        tb._offenders, tb.hits, tb.loaded, tb._send, tb.POLL_SECONDS = saved
+    by_ip = {r[1]: r for r in recorded}
+    xrs = {p["data"]["report"]["actionReport"]["ip"]: p["data"]["report"]["xrayReport"] for p in sent}
+    check("опрос: по отчёту на клиента, подробности — одной выборкой за тик",
+          len(sent) == 2 and hits_calls[0] == 1, f"отчётов {len(sent)}, выборок {hits_calls[0]}")
+    check("опрос: подробности — в журнал и в отчёт того, у кого сработало",
+          by_ip["10.8.0.5"][2] == hit and xrs["10.8.0.5"]["destination"] == "203.0.113.9:6881"
+          and by_ip["10.8.0.7"][2] is None and xrs["10.8.0.7"]["signature"] is None, str(recorded))
+
+    # Старое ядро не примет запись «что сработало» (склейка в set'е, «!= @set») — блокировщик
+    # должен подняться без неё, а не выключиться целиком на сервере клиента.
+    full, plain = tb.ruleset(600), tb.ruleset(600, hits=False)
+    check("запасные правила: без записи, остальное — строка в строку как в полных",
+          "hit_" not in plain and "!= @" not in plain
+          and [ln for ln in full.splitlines() if "hit_" not in ln] == plain.splitlines())
+
+    loads: list[str] = []
+    table_up = [False]
+
+    def kernel(accepts_hits: bool, accepts_plain: bool = True):
+        async def fake(*args, stdin=None):
+            if args[:2] == ("-f", "-"):
+                loads.append(stdin)
+                ok = accepts_hits if "hit_" in stdin else accepts_plain
+                table_up[0] = table_up[0] or ok
+                return (0, "") if ok else (1, "Error: Could not process rule: Operation not supported")
+            if args[:2] == ("list", "table"):
+                return (0, "") if table_up[0] else (1, "No such file or directory")
+            return 0, ""
+        return fake
+
+    class _Grab(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.msgs: list[str] = []
+
+        def emit(self, record):
+            self.msgs.append(record.getMessage())
+
+    grab = _Grab()
+    tlog = logging.getLogger("torrent")
+    saved_nft, saved_rules = tb._nft, tb._applied_rules
+    tlog.addHandler(grab)
+    try:
+        tb._nft, tb._applied_rules = kernel(accepts_hits=False), None
+        ok1 = asyncio.run(tb.apply([cl], {"block_duration": 600}))
+        check("старое ядро: btguard поднят без записи — сначала полные правила, потом запасные",
+              ok1 and loads == [full, plain], f"ok={ok1}, загрузок {len(loads)}")
+        check("старое ядро: в журнале агента сказано, почему нет подробностей",
+              any("без записи «что сработало»" in m for m in grab.msgs), str(grab.msgs))
+        asyncio.run(tb.apply([cl], {"block_duration": 600}))
+        check("старое ядро: следующий apply() не пересобирает таблицу (отметки целы)",
+              len(loads) == 2, f"загрузок {len(loads)}")
+        loads.clear()
+        table_up[0] = False
+        tb._nft, tb._applied_rules = kernel(accepts_hits=False, accepts_plain=False), None
+        ok2 = asyncio.run(tb.apply([cl], {"block_duration": 600}))
+        check("ядро не приняло и запасные — apply() честно False",
+              ok2 is False and tb._applied_rules is None and len(loads) == 2, f"ok={ok2}")
+        loads.clear()
+        table_up[0] = False
+        tb._nft, tb._applied_rules = kernel(accepts_hits=True), None
+        ok3 = asyncio.run(tb.apply([cl], {"block_duration": 600}))
+        check("новое ядро: одна загрузка полных правил", ok3 and loads == [full], f"загрузок {len(loads)}")
+    finally:
+        tb._nft, tb._applied_rules = saved_nft, saved_rules
+        tlog.removeHandler(grab)
+
     src = open(os.path.join(ROOT, "agent", "torrent.py"), encoding="utf-8").read()
     check("вебхук шлётся в отдельном потоке — агент не встаёт на 30 с",
-          "await asyncio.to_thread(_send, cfg, _report(cfg, client, ip))" in src)
+          "await asyncio.to_thread(_send, cfg, _report(cfg, client, ip, hit))" in src)
     check("без nft ручки не падают", "except FileNotFoundError:" in src)
     # apply() зовётся на каждое изменение клиентов: пересборка таблицы обнуляла бы баны.
     check("таблица пересобирается только при смене правил, баны переживают пересборку",

@@ -639,7 +639,12 @@ function fmtLogEntry(e) {
   if (k === 'connected') d = `подключился${e.endpoint ? ' — ' + e.endpoint : ''}`;
   else if (k === 'disconnected') d = `отключился — ${e.seconds != null ? e.seconds + ' c, ' : ''}↓${fmtBytes(e.rx || 0)} ↑${fmtBytes(e.tx || 0)}${e.reason ? ' · ' + e.reason : ''}`;
   else if (k === 'traffic') d = `трафик ↓${fmtBytes(e.rx || 0)} ↑${fmtBytes(e.tx || 0)} (Δ↓${fmtBytes(e.rxDelta || 0)} Δ↑${fmtBytes(e.txDelta || 0)})${e.endpoint ? ' · ' + e.endpoint : ''}`;
-  else if (k === 'torrent') d = `торрент${e.peer ? ' — ' + e.peer : ''}${e.ban ? ' · бан ' + fmtLeft(e.ban) : ''}`;
+  else if (k === 'torrent') {
+    // Что сработало (агент 1.2.0+): сигнатура, куда шёл пакет, UDP-порт программы клиента.
+    const sig = { dht: 'DHT', tracker: 'UDP-трекер', utp: 'uTP' }[e.sig] || e.sig || '';
+    const what = sig ? `${sig}${e.dst ? ' → ' + e.dst : ''}${e.sport ? ', порт программы ' + e.sport : ''}` : '';
+    d = `торрент${e.peer ? ' — ' + e.peer : ''}${what ? ' · ' + what : ''}${e.ban ? ' · бан ' + fmtLeft(e.ban) : ''}`;
+  }
   else if (k === 'torrent_unban') d = 'бан за торрент снят';
   else if (k === 'log') d = `лог ${e.state || ''}`;
   else if (k === 'zone') d = `зона${e.zone_id ? ' ' + e.zone_id : ''}`;
